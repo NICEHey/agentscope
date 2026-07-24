@@ -7,13 +7,20 @@ When a tool times out, this middleware:
   :class:`BackgroundTaskManager` (the task is **never cancelled**).
 - Yields a synthetic placeholder :class:`ToolResponse` so the agent
   loop unblocks immediately.
-- On task completion, pushes the real result as a
+- On task completion (success *or* unhandled failure), pushes a
   :class:`HintBlock` to the session's inbox via the message bus and
   enqueues a wakeup. From there the result follows the same path as a
   team message: :class:`InboxMiddleware` drains it into context on
   the next reasoning step (same run or a fresh wakeup-driven run),
   and :class:`WakeupDispatcher` ensures an idle session is started by
   some process.
+- On cancellation (``asyncio.CancelledError`` — e.g. ``ToolStop``,
+  session cancel, shutdown) nothing is delivered and no wakeup is
+  enqueued, preserving the existing cancel semantics.
+
+The failure hint contains only the tool name, tool-call id, and a
+concise error message — no traceback, tool parameters, or credential
+data are written to the inbox.
 
 The middleware no longer keeps its own pending-result store or
 retrigger callback — both responsibilities now live in the
@@ -41,6 +48,57 @@ from ..._logging import logger
 
 # Sentinel object used to signal end-of-stream in the drain queue.
 _QUEUE_SENTINEL = object()
+
+
+def _make_failure_hint(
+    tool_name: str,
+    tool_call_id: str,
+    exc: BaseException,
+    hint_source: str,
+) -> HintBlock:
+    """Build a failure-notification :class:`HintBlock` for a background tool.
+
+    The hint contains only the tool name, tool-call id, and a concise
+    error message derived from the exception type and ``str(exc)``.
+    Traceback objects, tool parameters, and any other data that could
+    contain credentials are deliberately **not** included — the inbox is
+    delivered straight into the LLM context and must not leak secrets.
+
+    Args:
+        tool_name (`str`):
+            Name of the offloaded tool.
+        tool_call_id (`str`):
+            The original tool-call id so the agent can correlate the
+            notification with its earlier call.
+        exc (`BaseException`):
+            The unhandled exception raised by the background task.
+        hint_source (`str`):
+            JSON-encoded source metadata (same shape as the success
+            path) so :class:`InboxMiddleware` can label the hint.
+
+    Returns:
+        `HintBlock`:
+            A text-only hint ready to be pushed to the session inbox.
+    """
+    # Only surface the exception type name and its message — exactly the
+    # same information that a synchronous tool failure would expose via
+    # ``Toolkit.call_tool`` (``f"{type(e).__name__}: {e}"``).  No
+    # traceback, no ``repr`` of the exception (which may include args
+    # carrying parameters), no tool-call input.
+    msg = str(exc)
+    error_text = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return HintBlock(
+        hint=(
+            f"<system-notification>"
+            f"Tool '{tool_name}' running in background "
+            f"(id={tool_call_id}) has failed with an error.\n\n"
+            f"Error: {error_text}\n\n"
+            f"You may retry the tool call or continue with alternative "
+            f"actions."
+            f"</system-notification>"
+        ),
+        source=hint_source,
+    )
 
 
 class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
@@ -119,8 +177,12 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         - It is registered with :attr:`_bg_manager` so that
           :class:`ToolStop` can target it and shutdown can cancel it.
         - A separate watcher coroutine is spawned to await the task's
-          completion and then push the result as a
-          :class:`HintBlock` to the session inbox + enqueue a wakeup.
+          completion and then push *one* completion notification
+          (success result or a concise failure hint for unhandled
+          exceptions) as a :class:`HintBlock` to the session inbox +
+          enqueue a wakeup.  On cancellation (``ToolStop``, session
+          cancel, shutdown) the watcher returns silently — no inbox
+          entry and no wakeup.
         - A synthetic :class:`~agentscope.tool.ToolResponse` notifying
           the agent of the background task id is yielded instead.
 
@@ -237,49 +299,35 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         )
 
         async def _deliver_when_done() -> None:
-            """Wait for the offloaded tool to finish, then push its
-            result to the session inbox + enqueue a wakeup.
+            """Wait for the offloaded tool to finish, then push *one*
+            completion notification (success *or* failure) to the
+            session inbox and enqueue *one* wakeup.
 
-            On cancellation (e.g. ``ToolStop``) or unhandled exception
-            no result is delivered — the agent is left without a
-            completion notification in those edge cases.
+            Three outcomes:
+
+            - **Cancellation** (e.g. ``ToolStop``, session cancel,
+              shutdown) — ``asyncio.CancelledError`` propagates out of
+              ``drain_task``; we log and return **without** delivering
+              anything or triggering a wakeup.  This preserves the
+              existing cancel semantics: the agent is already aware it
+              issued a stop.
+            - **Unhandled exception** — either ``drain_task`` itself
+              raises a non-cancel ``Exception``, or the drain coroutine
+              caught one and pushed it into the queue (without ever
+              producing a ``ToolResponse``).  We build a concise failure
+              :class:`HintBlock` (tool name + call id + error message,
+              no traceback / parameters) and deliver it through the
+              same inbox + wakeup path as a success.
+            - **Success** — ``drain_task`` completes and the queue
+              holds a ``ToolResponse`` (or no output).  The existing
+              delivery behaviour is preserved unchanged, including
+              multimodal content blocks.
+
+            The delivery block at the end is the **only** place that
+            calls ``queue_push`` / ``enqueue_run_trigger``, guaranteeing
+            that a given background task never delivers or wakes the
+            session more than once.
             """
-            try:
-                await drain_task
-            except asyncio.CancelledError:
-                logger.info(
-                    "Background tool '%s' cancelled, skipping delivery: "
-                    "session_id=%s",
-                    tool_name,
-                    session_id,
-                )
-                return
-            except Exception:  # pylint: disable=broad-except
-                logger.warning(
-                    "Background tool '%s' failed, skipping delivery: "
-                    "session_id=%s",
-                    tool_name,
-                    session_id,
-                    exc_info=True,
-                )
-                return
-
-            remaining_items: list = []
-            while not queue.empty():
-                try:
-                    item = queue.get_nowait()
-                    if isinstance(item, ToolResponse):
-                        remaining_items.append(item)
-                        break
-                except asyncio.QueueEmpty:
-                    break
-
-            all_items = snapshot + remaining_items
-            response: ToolResponse | None = next(
-                (i for i in all_items if isinstance(i, ToolResponse)),
-                None,
-            )
-
             tool_call_id = tool_call.id
 
             hint_source = json.dumps(
@@ -290,58 +338,147 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 ensure_ascii=False,
             )
 
-            if response is None or len(response.content) == 0:
-                hint = HintBlock(
-                    hint=(
-                        f"<system-notification>"
-                        f"Tool '{tool_name}' running in background "
-                        f"(id={tool_call_id}) has completed with no output."
-                        f"</system-notification>"
-                    ),
-                    source=hint_source,
+            # ----------------------------------------------------------
+            # 1. Await the drain task, classifying the outcome.
+            # ----------------------------------------------------------
+            hint: HintBlock
+            try:
+                await drain_task
+            except asyncio.CancelledError:
+                # User-initiated stop (ToolStop) / session cancel /
+                # shutdown — keep existing semantics: no failure
+                # notification, no extra wakeup.
+                logger.info(
+                    "Background tool '%s' cancelled, skipping delivery: "
+                    "session_id=%s",
+                    tool_name,
+                    session_id,
                 )
-
+                return
+            except Exception as exc:  # pylint: disable=broad-except
+                # drain_task itself raised (rare — _drain_to_queue
+                # normally catches Exception and pushes it into the
+                # queue, but failures in the finally/queue-put path or
+                # BaseException-derived errors other than CancelledError
+                # can still surface here).  Deliver a failure hint.
+                logger.warning(
+                    "Background tool '%s' failed with unhandled exception, "
+                    "delivering failure notification: session_id=%s",
+                    tool_name,
+                    session_id,
+                    exc_info=True,
+                )
+                hint = _make_failure_hint(
+                    tool_name,
+                    tool_call_id,
+                    exc,
+                    hint_source,
+                )
             else:
-                # Preserve all content blocks (text + multimodal) from
-                # the tool response so nothing is lost.
-                content_blocks: list[TextBlock | DataBlock] = deepcopy(
-                    response.content,
-                )
+                # drain_task completed normally — drain remaining
+                # queued items and look for a ToolResponse or an
+                # exception object pushed by _drain_to_queue.
+                remaining_items: list = []
+                queue_exc: BaseException | None = None
+                while not queue.empty():
+                    try:
+                        item = queue.get_nowait()
+                        if isinstance(item, BaseException):
+                            # _drain_to_queue caught an unhandled
+                            # exception from next_handler and pushed
+                            # it instead of a ToolResponse.
+                            queue_exc = item
+                        elif isinstance(item, ToolResponse):
+                            remaining_items.append(item)
+                            break
+                    except asyncio.QueueEmpty:
+                        break
 
-                prefix = (
-                    f"<system-notification>"
-                    f"Tool '{tool_name}' running in background "
-                    f"(id={tool_call_id}) has completed.\n\n"
-                    f"Result:\n\n"
-                )
-
-                if isinstance(content_blocks[0], TextBlock):
-                    content_blocks[0].text = prefix + content_blocks[0].text
-
+                if queue_exc is not None:
+                    # Unhandled exception captured from the drain
+                    # coroutine — no ToolResponse was produced.  Deliver
+                    # a failure notification instead of the misleading
+                    # "completed with no output" message.
+                    logger.warning(
+                        "Background tool '%s' raised an unhandled exception, "
+                        "delivering failure notification: session_id=%s",
+                        tool_name,
+                        session_id,
+                    )
+                    hint = _make_failure_hint(
+                        tool_name,
+                        tool_call_id,
+                        queue_exc,
+                        hint_source,
+                    )
                 else:
-                    content_blocks.insert(0, TextBlock(text=prefix))
-
-                suffix = "</system-notification>"
-
-                if isinstance(content_blocks[-1], TextBlock):
-                    content_blocks[-1].text += suffix
-                else:
-                    content_blocks.append(
-                        TextBlock(text=suffix),
+                    all_items = snapshot + remaining_items
+                    response: ToolResponse | None = next(
+                        (i for i in all_items if isinstance(i, ToolResponse)),
+                        None,
                     )
 
-                hint = HintBlock(
-                    hint=content_blocks,
-                    source=hint_source,
-                )
+                    if response is None or len(response.content) == 0:
+                        hint = HintBlock(
+                            hint=(
+                                f"<system-notification>"
+                                f"Tool '{tool_name}' running in background "
+                                f"(id={tool_call_id}) has completed with no "
+                                f"output."
+                                f"</system-notification>"
+                            ),
+                            source=hint_source,
+                        )
 
-            # Deliver via inbox + wakeup — same path as a team message.
-            # InboxMiddleware drains the inbox into context on the next
-            # reasoning step, and WakeupDispatcher kicks an idle session
-            # on whichever process picks up the wakeup.
+                    else:
+                        # Preserve all content blocks (text +
+                        # multimodal) from the tool response so nothing
+                        # is lost.  This path is unchanged — ERROR /
+                        # INTERRUPTED-state ToolResponses produced by
+                        # Toolkit.call_tool also flow through here with
+                        # their original content intact.
+                        content_blocks: list[TextBlock | DataBlock] = (
+                            deepcopy(
+                                response.content,
+                            )
+                        )
+
+                        prefix = (
+                            f"<system-notification>"
+                            f"Tool '{tool_name}' running in background "
+                            f"(id={tool_call_id}) has completed.\n\n"
+                            f"Result:\n\n"
+                        )
+
+                        if isinstance(content_blocks[0], TextBlock):
+                            content_blocks[0].text = (
+                                prefix + content_blocks[0].text
+                            )
+
+                        else:
+                            content_blocks.insert(0, TextBlock(text=prefix))
+
+                        suffix = "</system-notification>"
+
+                        if isinstance(content_blocks[-1], TextBlock):
+                            content_blocks[-1].text += suffix
+                        else:
+                            content_blocks.append(
+                                TextBlock(text=suffix),
+                            )
+
+                        hint = HintBlock(
+                            hint=content_blocks,
+                            source=hint_source,
+                        )
+
+            # ----------------------------------------------------------
+            # 2. Single delivery point — at most one inbox push and one
+            #    wakeup per background task, regardless of outcome.
+            # ----------------------------------------------------------
             logger.info(
-                "Background tool '%s' completed, pushing result to inbox "
-                "and enqueueing wakeup: session_id=%s",
+                "Background tool '%s' delivering completion notification "
+                "to inbox and enqueueing wakeup: session_id=%s",
                 tool_name,
                 session_id,
             )
