@@ -14,6 +14,13 @@ When a tool times out, this middleware:
   the next reasoning step (same run or a fresh wakeup-driven run),
   and :class:`WakeupDispatcher` ensures an idle session is started by
   some process.
+- On an unhandled tool exception, a concise failure notification
+  (tool name, call id, error type/message) is pushed through the same
+  inbox + wakeup path so the agent can react.  Traceback, full tool
+  parameters, and potentially-sensitive content are excluded.
+- On cancellation (``asyncio.CancelledError`` or
+  ``ToolResultState.INTERRUPTED`` from ``ToolStop``), no notification
+  is delivered, matching the explicit user intent to stop the tool.
 
 The middleware no longer keeps its own pending-result store or
 retrigger callback — both responsibilities now live in the
@@ -238,12 +245,67 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
 
         async def _deliver_when_done() -> None:
             """Wait for the offloaded tool to finish, then push its
-            result to the session inbox + enqueue a wakeup.
+            result (or a failure notification) to the session inbox +
+            enqueue a wakeup.
 
-            On cancellation (e.g. ``ToolStop``) or unhandled exception
-            no result is delivered — the agent is left without a
-            completion notification in those edge cases.
+            On cancellation (``asyncio.CancelledError`` from awaiting
+            the drain task, or a ``ToolResultState.INTERRUPTED``
+            response from ``call_tool``) no result is delivered — the
+            agent is left without a completion notification, matching
+            the explicit user intent to stop the tool.
+
+            On an unhandled exception a concise failure notification is
+            delivered through the same inbox + wakeup path so the agent
+            can react (retry, inform the user, etc.).  Traceback, full
+            tool parameters, and any potentially-sensitive content are
+            intentionally excluded.
             """
+            tool_call_id = tool_call.id
+            hint_source = json.dumps(
+                {
+                    "label": "tool_output",
+                    "sublabel": f"{tool_name} · {tool_call_id}",
+                },
+                ensure_ascii=False,
+            )
+
+            async def _push_failure(error_type: str, error_msg: str) -> None:
+                """Build and deliver a failure HintBlock via inbox + wakeup."""
+                failure_text = (
+                    f"<system-notification>"
+                    f"Tool '{tool_name}' running in background "
+                    f"(id={tool_call_id}) has failed with an error: "
+                    f"{error_type}"
+                )
+                if error_msg:
+                    failure_text += f": {error_msg}"
+                failure_text += "</system-notification>"
+
+                logger.warning(
+                    "Background tool '%s' failed, delivering error "
+                    "notification: session_id=%s, error=%s: %s",
+                    tool_name,
+                    session_id,
+                    error_type,
+                    error_msg,
+                )
+                failure_hint = HintBlock(
+                    hint=failure_text,
+                    source=hint_source,
+                )
+                await self._message_bus.queue_push(
+                    MessageBusKeys.inbox(session_id),
+                    failure_hint.model_dump(mode="json"),
+                )
+                await enqueue_run_trigger(
+                    self._message_bus,
+                    user_id=self._user_id,
+                    session_id=session_id,
+                    agent_id=self._agent_id,
+                )
+
+            # -- Await the drain task ------------------------------------
+            queue_exception: BaseException | None = None
             try:
                 await drain_task
             except asyncio.CancelledError:
@@ -254,25 +316,35 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     session_id,
                 )
                 return
-            except Exception:  # pylint: disable=broad-except
+            except Exception as exc:  # pylint: disable=broad-except
+                # The drain task itself raised (should be rare; _drain_to_queue
+                # usually catches Exception and puts it on the queue).
                 logger.warning(
-                    "Background tool '%s' failed, skipping delivery: "
-                    "session_id=%s",
+                    "Background tool '%s' drain task failed: session_id=%s",
                     tool_name,
                     session_id,
                     exc_info=True,
                 )
+                await _push_failure(type(exc).__name__, str(exc))
                 return
 
+            # -- Drain remaining items from the queue --------------------
             remaining_items: list = []
             while not queue.empty():
                 try:
                     item = queue.get_nowait()
-                    if isinstance(item, ToolResponse):
-                        remaining_items.append(item)
-                        break
                 except asyncio.QueueEmpty:
                     break
+                if isinstance(item, BaseException):
+                    # Exception from downstream middleware (caught by
+                    # _drain_to_queue and placed on the queue).
+                    queue_exception = item
+                elif isinstance(item, ToolResponse):
+                    remaining_items.append(item)
+                    break
+                # Other items (ToolChunks) before the response are ignored
+                # because the ToolResponse already contains the accumulated
+                # result via append_chunk.
 
             all_items = snapshot + remaining_items
             response: ToolResponse | None = next(
@@ -280,16 +352,42 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 None,
             )
 
-            tool_call_id = tool_call.id
+            # -- Handle exception from middleware chain ------------------
+            if queue_exception is not None:
+                await _push_failure(
+                    type(queue_exception).__name__,
+                    str(queue_exception),
+                )
+                return
 
-            hint_source = json.dumps(
-                {
-                    "label": "tool_output",
-                    "sublabel": f"{tool_name} · {tool_call_id}",
-                },
-                ensure_ascii=False,
-            )
+            # -- Handle interrupted (user cancelled via ToolStop) --------
+            if (
+                response is not None
+                and response.state == ToolResultState.INTERRUPTED
+            ):
+                logger.info(
+                    "Background tool '%s' interrupted by user, skipping "
+                    "delivery: session_id=%s",
+                    tool_name,
+                    session_id,
+                )
+                return
 
+            # -- Handle tool error (caught by call_tool) -----------------
+            if (
+                response is not None
+                and response.state == ToolResultState.ERROR
+            ):
+                error_type = "ToolExecutionError"
+                error_msg = ""
+                if response.content:
+                    first_block = response.content[0]
+                    if isinstance(first_block, TextBlock):
+                        error_msg = first_block.text
+                await _push_failure(error_type, error_msg)
+                return
+
+            # -- Success path (including DENIED and empty output) --------
             if response is None or len(response.content) == 0:
                 hint = HintBlock(
                     hint=(
