@@ -86,6 +86,69 @@ class SlowTool(ToolBase):
         )
 
 
+class _FailingToolParams(BaseModel):
+    """Parameters for the failing test tool."""
+
+    delay: float
+    error_message: str = "something went wrong"
+
+
+class FailingTool(ToolBase):
+    """A tool that sleeps briefly then raises an exception."""
+
+    name: str = "failing_tool"
+    description: str = "A tool that fails after a delay for testing error paths."
+    input_schema: dict = _FailingToolParams.model_json_schema()
+    is_concurrency_safe: bool = True
+    is_read_only: bool = True
+    is_state_injected: bool = False
+    is_external_tool: bool = False
+    is_mcp: bool = False
+    mcp_name: str | None = None
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        """Always allow.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input parameters.
+            context (`PermissionContext`):
+                The permission context.
+
+        Returns:
+            `PermissionDecision`:
+                Always ALLOW.
+        """
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="allowed",
+        )
+
+    async def __call__(  # type: ignore[override]
+        self,
+        delay: float,
+        error_message: str = "something went wrong",
+    ) -> ToolChunk:
+        """Sleep for *delay* seconds then raise RuntimeError.
+
+        Args:
+            delay (`float`):
+                Seconds to sleep before failing.
+            error_message (`str`):
+                The error message for the exception.
+
+        Returns:
+            `ToolChunk`:
+                Never returns — always raises.
+        """
+        await asyncio.sleep(delay)
+        raise RuntimeError(error_message)
+
+
 class _FastToolParams(BaseModel):
     """Parameters for the fast test tool."""
 
@@ -398,3 +461,148 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertTrue(asyncio_task.cancelled() or asyncio_task.cancelling())
         # Removed from manager
         self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_background_task_failure_delivers_error_notification(
+        self,
+    ) -> None:
+        """When a background tool raises an unhandled exception, a concise
+        error notification is pushed to the session inbox and a wakeup is
+        enqueued — using the same delivery path as successful completion."""
+
+        toolkit = Toolkit(tools=[FailingTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_fail",
+            name="failing_tool",
+            input=json.dumps(
+                {"delay": 0.2, "error_message": "connection refused"}
+            ),
+        )
+
+        async for _ in agent._acting(tool_call):  # pylint: disable=protected-access
+            pass
+
+        await asyncio.sleep(0.4)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        self.assertEqual(len(inbox_calls), 1)
+        _, hint_dict = inbox_calls[0].args
+
+        self.assertEqual(hint_dict["type"], "hint")
+        self.assertEqual(
+            hint_dict["source"],
+            '{"label": "tool_output", "sublabel": "failing_tool · call_fail"}',
+        )
+        hint_text = hint_dict["hint"]
+        self.assertIsInstance(hint_text, str)
+        self.assertIn("<system-notification>", hint_text)
+        self.assertIn("failing_tool", hint_text)
+        self.assertIn("call_fail", hint_text)
+        self.assertIn("ToolExecutionError", hint_text)
+        self.assertIn("connection refused", hint_text)
+        self.assertIn("failed", hint_text)
+        self.assertNotIn("Traceback", hint_text)
+        self.assertNotIn("delay", hint_text)
+        self.assertNotIn("RuntimeError", hint_text)
+
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        self.assertEqual(len(wakeup_calls), 1)
+        payload = wakeup_calls[0].args[1]
+        self.assertEqual(payload["user_id"], "u")
+        self.assertEqual(payload["session_id"], agent.state.session_id)
+        self.assertEqual(payload["agent_id"], "a")
+
+    async def test_cancelled_background_task_does_not_notify(self) -> None:
+        """When a background tool is cancelled via ToolStop, NO failure
+        notification is pushed to the inbox and NO wakeup is enqueued —
+        the cancellation is treated as an intentional user action."""
+
+        toolkit = Toolkit(tools=[SlowTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_cancel_no_notify",
+            name="slow_tool",
+            input=json.dumps({"delay": 10.0}),
+        )
+
+        async for _ in agent._acting(tool_call):  # pylint: disable=protected-access
+            pass
+
+        self.assertEqual(len(self.bg_manager.tasks), 1)
+        task_id = next(iter(self.bg_manager.tasks))
+        bg_task = self.bg_manager.tasks[task_id]
+
+        tool_stop_tools = await self.bg_manager.list_tools(
+            session_id=bg_task.session_id,
+        )
+        tool_stop = tool_stop_tools[0]
+        await tool_stop(task_id=task_id)
+
+        await asyncio.sleep(0.3)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        self.assertEqual(
+            len(inbox_calls),
+            0,
+            "Cancelled task must not push anything to the inbox",
+        )
+
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        self.assertEqual(
+            len(wakeup_calls),
+            0,
+            "Cancelled task must not enqueue a wakeup trigger",
+        )
+
+    async def test_background_task_no_duplicate_delivery(self) -> None:
+        """A background task (whether success or failure) must push to the
+        inbox and enqueue a wakeup at most once — never twice."""
+
+        toolkit = Toolkit(tools=[SlowTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_nodup",
+            name="slow_tool",
+            input=json.dumps({"delay": 0.2}),
+        )
+
+        async for _ in agent._acting(tool_call):  # pylint: disable=protected-access
+            pass
+
+        await asyncio.sleep(0.5)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        self.assertEqual(len(inbox_calls), 1)
+
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        self.assertEqual(len(wakeup_calls), 1)
