@@ -16,6 +16,7 @@ from agentscope.agent import Agent
 from agentscope.app.message_bus import MessageBus, MessageBusKeys
 from agentscope.app.middleware import ToolOffloadMiddleware
 from agentscope.app._manager import BackgroundTaskManager
+from agentscope.exception import DeveloperOrientedException
 from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.permission import (
     PermissionContext,
@@ -144,6 +145,127 @@ class FastTool(ToolBase):
         return ToolChunk(
             content=[TextBlock(text=f"FastTool: {value}")],
         )
+
+
+class _FailingToolParams(BaseModel):
+    """Parameters for the failing test tool."""
+
+    delay: float
+
+
+class FailingTool(ToolBase):
+    """A tool that sleeps then raises an ordinary exception.
+
+    ``Toolkit.call_tool`` catches ordinary exceptions and converts them
+    into an ERROR-state ``ToolResponse`` rather than re-raising, so this
+    exercises the ERROR-response failure path.
+    """
+
+    name: str = "failing_tool"
+    description: str = "A tool that fails after a delay for testing."
+    input_schema: dict = _FailingToolParams.model_json_schema()
+    is_concurrency_safe: bool = True
+    is_read_only: bool = True
+    is_state_injected: bool = False
+    is_external_tool: bool = False
+    is_mcp: bool = False
+    mcp_name: str | None = None
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        """Always allow.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input parameters.
+            context (`PermissionContext`):
+                The permission context.
+
+        Returns:
+            `PermissionDecision`:
+                Always ALLOW.
+        """
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="allowed",
+        )
+
+    async def __call__(  # type: ignore[override]
+        self,
+        delay: float,
+    ) -> ToolChunk:
+        """Sleep for *delay* seconds then raise.
+
+        Args:
+            delay (`float`):
+                Seconds to sleep before raising.
+
+        Raises:
+            `RuntimeError`:
+                Always, after the delay.
+        """
+        await asyncio.sleep(delay)
+        raise RuntimeError("boom: the tool blew up")
+
+
+class RaisingTool(ToolBase):
+    """A tool that raises a ``DeveloperOrientedException`` after a delay.
+
+    ``Toolkit.call_tool`` re-raises ``DeveloperOrientedException``, so
+    this exercises the queued-exception failure path in the middleware.
+    """
+
+    name: str = "raising_tool"
+    description: str = "A tool that raises a developer exception."
+    input_schema: dict = _FailingToolParams.model_json_schema()
+    is_concurrency_safe: bool = True
+    is_read_only: bool = True
+    is_state_injected: bool = False
+    is_external_tool: bool = False
+    is_mcp: bool = False
+    mcp_name: str | None = None
+
+    async def check_permissions(
+        self,
+        tool_input: dict[str, Any],
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        """Always allow.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input parameters.
+            context (`PermissionContext`):
+                The permission context.
+
+        Returns:
+            `PermissionDecision`:
+                Always ALLOW.
+        """
+        return PermissionDecision(
+            behavior=PermissionBehavior.ALLOW,
+            message="allowed",
+        )
+
+    async def __call__(  # type: ignore[override]
+        self,
+        delay: float,
+    ) -> ToolChunk:
+        """Sleep for *delay* seconds then raise a developer exception.
+
+        Args:
+            delay (`float`):
+                Seconds to sleep before raising.
+
+        Raises:
+            `DeveloperOrientedException`:
+                Always, after the delay.
+        """
+        await asyncio.sleep(delay)
+        raise DeveloperOrientedException("developer boom")
 
 
 class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
@@ -398,3 +520,139 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertTrue(asyncio_task.cancelled() or asyncio_task.cancelling())
         # Removed from manager
         self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_background_error_response_delivers_failure(self) -> None:
+        """An ordinary tool exception (surfaced as an ERROR-state
+        ToolResponse) is delivered to the inbox as a concise failure
+        notification and triggers exactly one wakeup."""
+
+        toolkit = Toolkit(tools=[FailingTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_fail",
+            name="failing_tool",
+            input=json.dumps({"delay": 0.2}),
+        )
+
+        # Trigger offload
+        # pylint: disable=protected-access
+        async for _ in agent._acting(tool_call):
+            pass
+
+        # Wait long enough for the background tool (0.2s) to fail
+        await asyncio.sleep(0.4)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        # Delivered exactly once — no duplicate delivery.
+        self.assertEqual(len(inbox_calls), 1)
+        _, hint_dict = inbox_calls[0].args
+        hint_text = hint_dict["hint"]
+        self.assertIn("has failed", hint_text)
+        self.assertIn("boom: the tool blew up", hint_text)
+        self.assertIn("failing_tool · call_fail", hint_dict["source"])
+        # No traceback leaks into the notification.
+        self.assertNotIn("Traceback", hint_text)
+
+        # Exactly one wakeup enqueued.
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        self.assertEqual(len(wakeup_calls), 1)
+        payload = wakeup_calls[0].args[1]
+        self.assertEqual(payload["user_id"], "u")
+        self.assertEqual(payload["session_id"], agent.state.session_id)
+        self.assertEqual(payload["agent_id"], "a")
+
+    async def test_background_raised_exception_delivers_failure(self) -> None:
+        """A tool raising a DeveloperOrientedException (re-raised by
+        Toolkit.call_tool, surfaced as a queued exception) is delivered as
+        a concise failure notification with a single wakeup."""
+
+        toolkit = Toolkit(tools=[RaisingTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_raise",
+            name="raising_tool",
+            input=json.dumps({"delay": 0.2}),
+        )
+
+        # pylint: disable=protected-access
+        async for _ in agent._acting(tool_call):
+            pass
+
+        await asyncio.sleep(0.4)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        self.assertEqual(len(inbox_calls), 1)
+        _, hint_dict = inbox_calls[0].args
+        hint_text = hint_dict["hint"]
+        self.assertIn("has failed", hint_text)
+        # The concise error carries the exception type + message.
+        self.assertIn("DeveloperOrientedException", hint_text)
+        self.assertIn("developer boom", hint_text)
+
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        self.assertEqual(len(wakeup_calls), 1)
+
+    async def test_background_cancellation_skips_delivery(self) -> None:
+        """When a background task is cancelled (user stop / ToolStop), no
+        failure notification is delivered and no wakeup is enqueued."""
+
+        toolkit = Toolkit(tools=[SlowTool()])
+        agent, middleware = self._make_agent(toolkit, timeout_secs=0.05)
+
+        tool_call = ToolCallBlock(
+            id="call_cancel_delivery",
+            name="slow_tool",
+            input=json.dumps({"delay": 10.0}),
+        )
+
+        # pylint: disable=protected-access
+        async for _ in agent._acting(tool_call):
+            pass
+
+        self.assertEqual(len(self.bg_manager.tasks), 1)
+        task_id = next(iter(self.bg_manager.tasks))
+        bg_task = self.bg_manager.tasks[task_id]
+
+        # Stop the tool via ToolStop, which cancels the underlying task.
+        tool_stop_tools = await self.bg_manager.list_tools(
+            session_id=bg_task.session_id,
+        )
+        await tool_stop_tools[0](task_id=task_id)
+
+        # Give the deliverer coroutine a chance to run its cancel branch.
+        await asyncio.sleep(0.2)
+
+        mock_bus = middleware._message_bus
+        inbox_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.inbox(agent.state.session_id)
+        ]
+        wakeup_calls = [
+            c
+            for c in mock_bus.queue_push.call_args_list
+            if c.args[0] == MessageBusKeys.wakeup_queue()
+        ]
+        # Nothing delivered, nothing woken.
+        self.assertEqual(len(inbox_calls), 0)
+        self.assertEqual(len(wakeup_calls), 0)

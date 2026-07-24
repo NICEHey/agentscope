@@ -43,6 +43,33 @@ from ..._logging import logger
 _QUEUE_SENTINEL = object()
 
 
+def _extract_text(response: "ToolResponse | None") -> str:
+    """Join the text of every :class:`TextBlock` in *response*.
+
+    Used to build a concise error summary from an ERROR-state tool
+    response. Only textual content is included — binary/multimodal
+    blocks are ignored so no opaque or oversized payload leaks into the
+    failure notification.
+
+    Args:
+        response (`ToolResponse | None`):
+            The tool response to extract text from, or ``None``.
+
+    Returns:
+        `str`:
+            The concatenated text, or an empty string when *response* is
+            ``None`` or carries no textual content.
+    """
+    if response is None:
+        return ""
+    parts = [
+        block["text"]
+        for block in (b.model_dump() for b in response.content)
+        if block.get("type") == "text" and block.get("text")
+    ]
+    return "\n".join(parts)
+
+
 class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
     """Middleware that offloads timed-out tool calls to background tasks.
 
@@ -237,12 +264,22 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         )
 
         async def _deliver_when_done() -> None:
-            """Wait for the offloaded tool to finish, then push its
-            result to the session inbox + enqueue a wakeup.
+            """Wait for the offloaded tool to finish, then push a
+            notification to the session inbox + enqueue a wakeup.
 
-            On cancellation (e.g. ``ToolStop``) or unhandled exception
-            no result is delivered — the agent is left without a
-            completion notification in those edge cases.
+            Three terminal paths, all delivered at most once:
+
+            - **Success** — the tool's :class:`ToolResponse` (including
+              multimodal content) is forwarded as before.
+            - **Failure** — an unhandled tool exception (surfaced by
+              :func:`_drain_to_queue` as a queued exception object) is
+              turned into a concise failure notification carrying the
+              tool name, tool call id and a short error string. No
+              traceback, tool arguments or other potentially sensitive
+              payload is included.
+            - **Cancellation** — :class:`asyncio.CancelledError` (e.g.
+              ``ToolStop`` or shutdown) preserves the existing cancel
+              semantics: nothing is delivered and no wakeup is enqueued.
             """
             try:
                 await drain_task
@@ -255,30 +292,77 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 )
                 return
             except Exception:  # pylint: disable=broad-except
+                # _drain_to_queue swallows tool exceptions into the queue,
+                # so reaching here is unexpected. Skip delivery defensively.
                 logger.warning(
-                    "Background tool '%s' failed, skipping delivery: "
-                    "session_id=%s",
+                    "Background tool '%s' failed unexpectedly, skipping "
+                    "delivery: session_id=%s",
                     tool_name,
                     session_id,
                     exc_info=True,
                 )
                 return
 
-            remaining_items: list = []
+            # Drain the whole queue for the terminal outcome. Three cases:
+            #   * a raised exception (surfaced by _drain_to_queue) — failure;
+            #   * an ERROR/INTERRUPTED-state ToolResponse from
+            #     Toolkit.call_tool — failure / cancellation;
+            #   * a SUCCESS-state ToolResponse — success.
+            # We drain fully (rather than breaking on the first ToolResponse)
+            # because Toolkit.call_tool's ``finally: yield tool_response``
+            # emits a placeholder ToolResponse *before* a re-raised exception
+            # reaches the queue; the exception must win.
+            response: ToolResponse | None = None
+            error: BaseException | None = None
+            cancelled = False
             while not queue.empty():
                 try:
                     item = queue.get_nowait()
-                    if isinstance(item, ToolResponse):
-                        remaining_items.append(item)
-                        break
                 except asyncio.QueueEmpty:
                     break
+                if item is _QUEUE_SENTINEL:
+                    continue
+                if isinstance(item, asyncio.CancelledError):
+                    cancelled = True
+                    break
+                if isinstance(item, BaseException):
+                    error = item
+                    continue
+                if isinstance(item, ToolResponse):
+                    response = item
 
-            all_items = snapshot + remaining_items
-            response: ToolResponse | None = next(
-                (i for i in all_items if isinstance(i, ToolResponse)),
-                None,
-            )
+            # A queued CancelledError means the tool was stopped mid-flight —
+            # keep the existing cancel semantics and deliver nothing.
+            if cancelled:
+                logger.info(
+                    "Background tool '%s' cancelled, skipping delivery: "
+                    "session_id=%s",
+                    tool_name,
+                    session_id,
+                )
+                return
+
+            if response is None and error is None:
+                response = next(
+                    (i for i in snapshot if isinstance(i, ToolResponse)),
+                    None,
+                )
+
+            # A tool that was stopped (ToolStop / shutdown) surfaces as an
+            # INTERRUPTED ToolResponse from Toolkit.call_tool. Preserve the
+            # existing cancel semantics: no notification, no wakeup.
+            if (
+                error is None
+                and response is not None
+                and response.state == ToolResultState.INTERRUPTED
+            ):
+                logger.info(
+                    "Background tool '%s' interrupted, skipping delivery: "
+                    "session_id=%s",
+                    tool_name,
+                    session_id,
+                )
+                return
 
             tool_call_id = tool_call.id
 
@@ -290,7 +374,42 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 ensure_ascii=False,
             )
 
-            if response is None or len(response.content) == 0:
+            # Determine whether this is a failure. Two representations:
+            # - a raised exception surfaced by _drain_to_queue, or
+            # - an ERROR-state ToolResponse produced by Toolkit.call_tool
+            #   for ordinary tool exceptions.
+            failed = error is not None or (
+                response is not None
+                and response.state == ToolResultState.ERROR
+            )
+
+            if failed:
+                # Build a concise, credential-safe error summary. We only
+                # expose a short error string usable for further reasoning —
+                # never a traceback, tool arguments, or other payload that
+                # might carry secrets.
+                if error is not None:
+                    error_text = f"{type(error).__name__}: {error}".strip()
+                else:
+                    error_text = _extract_text(response)
+
+                error_text = error_text.strip() or "unknown error"
+                max_error_len = 500
+                if len(error_text) > max_error_len:
+                    error_text = error_text[:max_error_len] + "…"
+
+                hint = HintBlock(
+                    hint=(
+                        f"<system-notification>"
+                        f"Tool '{tool_name}' running in background "
+                        f"(id={tool_call_id}) has failed.\n\n"
+                        f"Error: {error_text}"
+                        f"</system-notification>"
+                    ),
+                    source=hint_source,
+                )
+
+            elif response is None or len(response.content) == 0:
                 hint = HintBlock(
                     hint=(
                         f"<system-notification>"
@@ -340,9 +459,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             # reasoning step, and WakeupDispatcher kicks an idle session
             # on whichever process picks up the wakeup.
             logger.info(
-                "Background tool '%s' completed, pushing result to inbox "
-                "and enqueueing wakeup: session_id=%s",
+                "Background tool '%s' finished (%s), pushing notification to "
+                "inbox and enqueueing wakeup: session_id=%s",
                 tool_name,
+                "failure" if failed else "success",
                 session_id,
             )
             await self._message_bus.queue_push(
